@@ -75,4 +75,4 @@ async function whatsNew() {
   return { current: version, development: Boolean(parseVersion(version)?.[3]), entries };
 }
 
-module.exports = { whatsNew, compareVersions };
+module.exports = { whatsNew };
