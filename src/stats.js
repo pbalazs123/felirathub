@@ -19,9 +19,13 @@ const DAY = 24 * HOUR;
 const PARENT_WINDOW_MS = 6 * 60 * 60 * 1000;
 const DAILY_KEEP_DAYS = 90;
 const PAGE_SIZE = 50;
-// Without DATA_DIR the history lives in memory, so it is also capped by size: at most this many
-// requests (roughly 50 MB), the oldest are deleted first.
-const MEMORY_HISTORY_ROWS = 50000;
+// The history is also capped by size: at most this many requests (fewer in memory, roughly 50 MB),
+// the oldest are deleted first. Checked every hour and after this many new ones.
+const MAX_HISTORY_ROWS = persistent ? 200000 : 50000;
+const TRIM_EVERY_ROWS = 1000;
+// Parts of a request come from the visitor and can be very long, so each is cut to this length.
+const MAX_TEXT = 500;
+const MAX_URL = 2000;
 
 const startedAt = Date.now();
 const sites = new Map();
@@ -32,6 +36,23 @@ function maskIp(ip) {
   if (ip.includes(':')) return `${ip.split(':')[0] || '::'}:•••`;
   const first = ip.split('.')[0];
   return /^\d+$/.test(first) ? `${first}.•••.•.•` : '•••';
+}
+
+const cut = (text, length = MAX_TEXT) => (typeof text === 'string' ? text.slice(0, length) : text ?? null);
+
+// Statistics must never get in the way of the addon: when the database can't be written (e.g. the
+// disk is full), say so at most once a minute and go on.
+let lastComplaint = 0;
+function safely(task) {
+  try {
+    return task();
+  } catch (error) {
+    if (Date.now() - lastComplaint > 60 * 1000) {
+      lastComplaint = Date.now();
+      console.error('[stats] could not use the database:', error.message);
+    }
+    return undefined;
+  }
 }
 
 // Installs and configure page visits count in the totals but aren't listed in Live and History.
@@ -45,7 +66,6 @@ const sql = {
   addDaily: db.prepare(`INSERT INTO daily (day, requests, searches, found, downloads, installs, errors, total_ms) VALUES (?, 1, ?, ?, ?, ?, ?, ?)
     ON CONFLICT (day) DO UPDATE SET requests = requests + 1, searches = searches + excluded.searches, found = found + excluded.found,
     downloads = downloads + excluded.downloads, installs = installs + excluded.installs, errors = errors + excluded.errors, total_ms = total_ms + excluded.total_ms`),
-  addTitle: db.prepare('INSERT INTO daily_titles (day, title, count) VALUES (?, ?, 1) ON CONFLICT (day, title) DO UPDATE SET count = count + 1'),
   addSource: db.prepare(`INSERT INTO daily_sources (day, host, ok, error, total_ms) VALUES (?, ?, ?, ?, ?)
     ON CONFLICT (day, host) DO UPDATE SET ok = ok + excluded.ok, error = error + excluded.error, total_ms = total_ms + excluded.total_ms`),
   sourcesOfDay: db.prepare('SELECT host, ok, error, total_ms FROM daily_sources WHERE day = ?'),
@@ -64,7 +84,6 @@ const sql = {
   deleteBeyond: db.prepare('DELETE FROM requests WHERE id <= (SELECT id FROM requests ORDER BY id DESC LIMIT 1 OFFSET ?)'),
   deleteOldDaily: [
     db.prepare('DELETE FROM daily WHERE day < ?'),
-    db.prepare('DELETE FROM daily_titles WHERE day < ?'),
     db.prepare('DELETE FROM daily_sources WHERE day < ?')
   ]
 };
@@ -78,23 +97,38 @@ function parentOf(ip, time, key) {
 
 // request: { time, ip, headers, kind, detail, results, status, ms, url, client,
 //   files: [[file name, source, name shown in the player, key], ...], meta: { imdbId, name, year, ... } }
-function recordRequest({ ip, headers, time, kind, detail, results, status, ms, url, client, files, meta }) {
+let sinceTrim = 0;
+function recordRequest(request) {
   if (!ENABLED) return;
+  safely(() => {
+    insertRequest(request);
+    sinceTrim += 1;
+    if (sinceTrim >= TRIM_EVERY_ROWS) trimHistory();
+  });
+}
+
+function trimHistory() {
+  sinceTrim = 0;
+  sql.deleteBeyond.run(MAX_HISTORY_ROWS);
+}
+
+function insertRequest({ ip, headers, time, kind, detail, results, status, ms, url, client, files, meta }) {
   const masked = maskIp(ip);
   const parent = kind === 'subtitle file' ? parentOf(masked, time, files?.[0]?.[3]) : null;
-  sql.insertRequest.run(time, kind, detail ?? null, results ?? null, status, ms, masked, countryOf(ip, headers) || null,
-    url ?? null, files?.length ? JSON.stringify(files) : null, client ?? null, meta ? JSON.stringify(meta) : null, parent);
+  const shortFiles = files?.length ? JSON.stringify(files.map((file) => file.map((part) => cut(part)))) : null;
+  const shortMeta = meta ? JSON.stringify(Object.fromEntries(Object.entries(meta).map(([key, value]) => [key, cut(value)]))) : null;
+  sql.insertRequest.run(time, kind, cut(detail), results ?? null, status, ms, masked, countryOf(ip, headers) || null,
+    cut(url, MAX_URL), shortFiles, cut(client), shortMeta, parent);
   const search = kind === 'subtitles';
   sql.addDaily.run(dayOf(time), search ? 1 : 0, search && results > 0 ? 1 : 0, kind === 'subtitle file' ? 1 : 0,
     kind === 'manifest' ? 1 : 0, status >= 500 ? 1 : 0, ms);
-  if (search && detail) sql.addTitle.run(dayOf(time), detail);
 }
 
 // Today's counters per site, continued from the database after a restart.
 function siteFor(host) {
   let site = sites.get(host);
   if (!site || site.day !== dayOf()) {
-    const stored = sql.sourcesOfDay.all(dayOf()).find((row) => row.host === host);
+    const stored = safely(() => sql.sourcesOfDay.all(dayOf()))?.find((row) => row.host === host);
     site = { host, day: dayOf(), okToday: stored?.ok ?? 0, errorToday: stored?.error ?? 0, totalMs: stored?.total_ms ?? 0,
       timed: (stored?.ok ?? 0) + (stored?.error ?? 0), rateLimited: 0, last: null };
     sites.set(host, site);
@@ -114,7 +148,7 @@ function recordOutgoing(host, result, ms = 0) {
   site.totalMs += ms;
   site.timed += 1;
   site.last = { ok: result === 'ok', time: Date.now() };
-  if (ENABLED) sql.addSource.run(dayOf(), host, result === 'ok' ? 1 : 0, result === 'ok' ? 0 : 1, ms);
+  if (ENABLED) safely(() => sql.addSource.run(dayOf(), host, result === 'ok' ? 1 : 0, result === 'ok' ? 0 : 1, ms));
 }
 
 function siteStats(host) {
@@ -131,12 +165,12 @@ function siteStats(host) {
 
 function cleanUp() {
   sql.deleteOld.run(Date.now() - settings.historyDays * DAY);
-  if (!persistent) sql.deleteBeyond.run(MEMORY_HISTORY_ROWS);
+  trimHistory();
   const oldestDay = dayOf(Date.now() - DAILY_KEEP_DAYS * DAY);
   sql.deleteOldDaily.forEach((statement) => statement.run(oldestDay));
 }
-setInterval(cleanUp, HOUR).unref();
-setTimeout(cleanUp, 10 * 1000).unref();
+setInterval(() => safely(cleanUp), HOUR).unref();
+setTimeout(() => safely(cleanUp), 10 * 1000).unref();
 
 let cpuPercent = 0;
 let lastCpu = process.cpuUsage();
@@ -245,4 +279,4 @@ function deleteHistory(ids) {
   return Number(db.prepare(`DELETE FROM requests WHERE id IN (${list}) OR parent IN (${list})`).run(...numbers, ...numbers).changes);
 }
 
-module.exports = { MEMORY_HISTORY_ROWS, ENABLED, recordRequest, recordOutgoing, snapshot, history, deleteHistory, maskIp, siteStats };
+module.exports = { MAX_HISTORY_ROWS, ENABLED, recordRequest, recordOutgoing, snapshot, history, deleteHistory, siteStats };
