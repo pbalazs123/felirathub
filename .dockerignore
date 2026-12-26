@@ -6,3 +6,15 @@ npm-debug.log
 .buildpacks
 Procfile
 docker-compose.yml
+# Local files that must never end up in an image
+.env
+.env.*
+CLAUDE.md
+.claude
+data
+*.db
+*.db-*
+# Not needed to run the addon
+test
+assets/screenshots
+.gitignore
