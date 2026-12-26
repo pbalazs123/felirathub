@@ -4,7 +4,8 @@
 // sites use them, and following one could lead the subtitle proxy elsewhere.
 // A site that keeps failing is left alone for a while: "429 Too Many Requests" pauses it at once
 // (for its Retry-After, 5 to 60 minutes), 3 failures in a row (5xx, timeouts, network errors) for
-// 15 minutes. Requests during a pause fail at once, without touching the site.
+// 15 minutes. Requests during a pause fail at once, without touching the site; so do the ones that
+// were already waiting for their turn when it began.
 
 const settings = require('./settings');
 const stats = require('./stats');
@@ -27,12 +28,18 @@ function pausedUntil(host) {
 }
 
 function pause(host, ms, reason) {
-  const until = Date.now() + ms;
+  const until = Math.max(Date.now() + ms, pausedUntil(host) ?? 0);
   trouble.set(host, { failures: 0, pausedUntil: until });
   console.error(`[net] ${host}: ${reason}, pausing requests until ${new Date(until).toISOString()}`);
 }
 
+// Answers that arrive during a pause belong to requests from before it and don't change it.
+function succeeded(host) {
+  if (!pausedUntil(host)) trouble.delete(host);
+}
+
 function failed(host) {
+  if (pausedUntil(host)) return;
   const failures = (trouble.get(host)?.failures ?? 0) + 1;
   if (failures >= FAILURES_BEFORE_PAUSE) pause(host, PAUSE_MS, `${failures} failures in a row`);
   else trouble.set(host, { failures, pausedUntil: 0 });
@@ -68,14 +75,25 @@ async function readBody(response, maxBytes) {
   return Buffer.concat(chunks);
 }
 
-async function get(url, { maxBytes = settings.pageMaxBytes } = {}) {
-  const { protocol, host } = new URL(url);
-  if (protocol !== 'https:' && protocol !== 'http:') throw new Error(`Unsupported URL: ${url}`);
-
+function refuseWhilePaused(host) {
   const paused = pausedUntil(host);
   if (paused) throw new Error(`${host} is paused until ${new Date(paused).toISOString()} after errors`);
+}
 
+// Whether the site or the network is to blame. A refused redirect or a request that could not even
+// be made (no cause) is not the site's fault.
+function isSiteFailure(error) {
+  if (error.name === 'TimeoutError' || error.name === 'AbortError') return true;
+  return Boolean(error.cause) && !/redirect/i.test(String(error.cause.message || error.cause));
+}
+
+async function get(url, { maxBytes = settings.pageMaxBytes } = {}) {
+  const { protocol, host, username, password } = new URL(url);
+  if ((protocol !== 'https:' && protocol !== 'http:') || username || password) throw new Error(`Unsupported URL for ${host}`);
+
+  refuseWhilePaused(host);
   await waitForTurn(host);
+  refuseWhilePaused(host);
   const startedAt = Date.now();
   let response;
   try {
@@ -85,27 +103,26 @@ async function get(url, { maxBytes = settings.pageMaxBytes } = {}) {
       signal: AbortSignal.timeout(TIMEOUT_MS)
     });
   } catch (error) {
-    // Timeouts and network errors (a refused redirect is our rule, not the site's fault).
     stats.recordOutgoing(host, 'error', Date.now() - startedAt);
-    if (!/redirect/i.test(String(error.cause?.message || error.message))) failed(host);
+    if (isSiteFailure(error)) failed(host);
     throw error;
   }
   try {
     if (response.status === 429) pause(host, retryAfterMs(response), 'HTTP 429');
     else if (response.status >= 500) failed(host);
-    else trouble.delete(host);
     if (!response.ok) throw new Error(`HTTP ${response.status} from ${host}`);
     const body = await readBody(response, maxBytes);
+    succeeded(host);
     stats.recordOutgoing(host, 'ok', Date.now() - startedAt);
     return body;
   } catch (error) {
     stats.recordOutgoing(host, 'error', Date.now() - startedAt);
+    if (isSiteFailure(error)) failed(host); // e.g. the connection broke in the middle of the answer
     throw error;
   }
 }
 
 module.exports = {
-  USER_AGENT,
   pausedUntil,
   getBuffer: (url, options) => get(url, options),
   getText: async (url) => (await get(url)).toString('utf8'),
