@@ -178,10 +178,12 @@ All settings are optional environment variables.
 |----------|---------|--------------|
 | `PORT` | `7000` | Port to listen on |
 | `APP_BASE_PATH` | – | Serve under a subpath, e.g. `/felirathub` |
-| `HISTORY_DAYS` | `30` | Days the request history is kept (daily totals: 90). When kept in memory it's also capped at 50,000 requests |
+| `HISTORY_DAYS` | `30` | Days the request history is kept (daily totals: 90). At most 200,000 requests are kept (50,000 in memory) |
 | `CACHE_DIR_MAX_MB` | `500` | Size limit of the disk cache |
 | `SEARCH_CACHE_HOURS` | `12` | How long search results are cached |
 | `RATE_LIMIT_PER_SECOND` | `2` | Requests per second to each source |
+| `CLIENT_LIMIT_PER_MINUTE` | `60` | Searches and subtitle downloads per minute for one visitor (`0` = no limit; visitors on your own network have none) |
+| `CLIENT_IP_HEADER` | `auto` | Where a visitor's address comes from. `auto` works behind Cloudflare and the usual reverse proxies; behind a proxy other than Cloudflare, `x-forwarded-for` is stricter. Also `cf-connecting-ip`, `x-real-ip`, `none` |
 | `DEBUG_SUBS` | `0` | `1` logs every subtitle search |
 | `ARCHIVE_EXTRACT_CONCURRENCY` | `1` | Season packs extracted at once |
 | `SUBTITLE_MAX_BYTES` | `2097152` | Largest subtitle accepted |
