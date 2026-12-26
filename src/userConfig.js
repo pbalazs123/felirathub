@@ -42,4 +42,4 @@ function fromSegment(segment) {
   }
 }
 
-module.exports = { defaults, normalize, fromSegment, LANGUAGES, SOURCES };
+module.exports = { defaults, fromSegment };
