@@ -97,10 +97,9 @@ function add(input, buffer) {
   if (!FORMATS[format]) throw new Error('The file must be an .srt, .vtt, .ass or .ssa subtitle');
   if (!Buffer.isBuffer(buffer) || !buffer.length) throw new Error('The file is empty');
   if (buffer.length > settings.subtitleMaxBytes) throw new Error(`The file is larger than ${Math.round(settings.subtitleMaxBytes / 1024)} KB`);
-  // Subtitles are text: no archives, videos or other binary files (a zero byte gives those away;
-  // UTF-16 text has them too, and players can't use that either).
-  if (buffer.includes(0)) throw new Error('This is not a text subtitle file');
+  // Subtitles are text: no archives, videos or other binary files (a zero byte gives those away).
   const text = toUtf8(buffer);
+  if (text.includes(0)) throw new Error('This is not a text subtitle file');
 
   const row = sql.insert.run(Date.now(), imdb, input.type, season, episode, cleanText(input.title, 200) || null, wholeNumber(input.year),
     input.lang, input.forced ? 1 : 0, cleanText(input.release, 160) || null, filename, format, text.length);
@@ -165,4 +164,4 @@ function search({ type, imdbId, season, episode }) {
   }));
 }
 
-module.exports = { name: NAME, enabled, add, remove, list, read, search, LANGUAGES, FORMATS };
+module.exports = { name: NAME, enabled, add, remove, list, read, search };
