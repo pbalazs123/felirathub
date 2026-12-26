@@ -1,17 +1,23 @@
 // Dashboard sign-in: one admin password (DASHBOARD_PASSWORD), a signed session cookie, and a limit
-// on failed attempts. Without DASHBOARD_PASSWORD admin sign-in is disabled.
+// on failed attempts per visitor. When many attempts fail overall, sign-in only gets slower: if it
+// were blocked for everyone, anybody could lock the owner out. Without DASHBOARD_PASSWORD admin sign-in is disabled.
 
 const crypto = require('node:crypto');
+const { setTimeout: delay } = require('node:timers/promises');
 const settings = require('../settings');
+const { visitorKey } = require('./visitor');
 
 const COOKIE = 'ss_session';
 const SESSION_MS = 12 * 60 * 60 * 1000;
-const MAX_FAILURES = 5; // per client address
-const MAX_TOTAL_FAILURES = 20; // overall, because client addresses can be forged
+const MAX_FAILURES = 5; // per visitor
+const SLOW_AFTER_FAILURES = 20; // overall, because visitors' addresses can be forged
+const SLOW_MS = 2000; // how long an attempt then takes
+const MAX_SLOW_ATTEMPTS = 5; // and how many may wait at the same time
 const FAILURE_WINDOW_MS = 15 * 60 * 1000;
 const secret = crypto.randomBytes(32); // sessions end when the server restarts
-const failures = new Map(); // client address -> recent failure times (memory only, 15 minutes)
+const failures = new Map(); // visitor -> recent failure times (memory only, 15 minutes)
 let allFailures = []; // recent failure times from everyone
+let slowAttempts = 0;
 
 const enabled = Boolean(settings.dashboardPassword);
 
@@ -50,19 +56,24 @@ function cookie(value, maxAgeSeconds, secure) {
   ].filter(Boolean).join('; ');
 }
 
-function tooManyFailures(client) {
-  const recent = (time) => Date.now() - time < FAILURE_WINDOW_MS;
-  failures.set(client, (failures.get(client) || []).filter(recent));
-  allFailures = allFailures.filter(recent);
-  return failures.get(client).length >= MAX_FAILURES || allFailures.length >= MAX_TOTAL_FAILURES;
-}
+const recent = (times = []) => times.filter((time) => Date.now() - time < FAILURE_WINDOW_MS);
+const isBlocked = (client) => recent(failures.get(client)).length >= MAX_FAILURES;
 
 // Returns { status, cookie? } for a sign-in attempt.
-function signIn(password, client, secure) {
+async function signIn(password, address, secure) {
   if (!enabled) return { status: 403 };
-  if (tooManyFailures(client)) return { status: 429 };
+  const client = visitorKey(address);
+  if (isBlocked(client)) return { status: 429 };
+  allFailures = recent(allFailures);
+  if (allFailures.length >= SLOW_AFTER_FAILURES) {
+    if (slowAttempts >= MAX_SLOW_ATTEMPTS) return { status: 429 };
+    slowAttempts += 1;
+    await delay(SLOW_MS);
+    slowAttempts -= 1;
+    if (isBlocked(client)) return { status: 429 };
+  }
   if (!sameText(password, settings.dashboardPassword)) {
-    failures.get(client).push(Date.now());
+    failures.set(client, [...recent(failures.get(client)), Date.now()]);
     allFailures.push(Date.now());
     return { status: 401 };
   }
@@ -77,7 +88,7 @@ function signOutCookie(secure) {
 
 setInterval(() => {
   for (const [client, times] of failures) {
-    if (times.every((time) => Date.now() - time >= FAILURE_WINDOW_MS)) failures.delete(client);
+    if (!recent(times).length) failures.delete(client);
   }
 }, FAILURE_WINDOW_MS).unref();
 
