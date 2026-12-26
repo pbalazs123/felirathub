@@ -66,23 +66,27 @@ function namesOf(subtitles) {
   });
 }
 
+// { found, failed }: a source that can't be reached gives no subtitles, but isn't the same as "none".
 async function searchSource(source, query) {
   try {
-    return await SOURCES[source].search(query);
+    return { found: await SOURCES[source].search(query), failed: false };
   } catch (error) {
     console.error(`[${source}]`, error?.message || error);
-    return [];
+    return { found: [], failed: true };
   }
 }
 
-// Returns { subtitles } for players, and for the dashboard `title`, `video` ({ imdbId, type, name,
+// Returns { subtitles } for players, `incomplete` when a needed source failed (such an answer must
+// not be cached), and for the dashboard `title`, `video` ({ imdbId, type, name,
 // year, season, episode }) and `served` ([[file name, source, name shown in the player, key], ...]).
 async function findSubtitles({ type, id, extra = {}, config }) {
   const video = readVideo(type, id, extra);
   if (!/^tt\d+$/.test(video.imdbId)) return { subtitles: [], title: '', video: null, served: [] };
 
+  let titleFailed = false;
   const meta = await cinemeta.getMeta(type, video.imdbId).catch((error) => {
     console.error('[cinemeta]', error.message);
+    titleFailed = true;
     return null;
   });
   const query = {
@@ -105,15 +109,18 @@ async function findSubtitles({ type, id, extra = {}, config }) {
   // a (non-forced) subtitle, or, when the player sent the file name, without one that matches it at
   // least GOOD_MATCH %. All are then ranked together, so the better fit comes first.
   const uploaded = uploads.search(query);
-  const firstChoice = [...uploaded, ...(config.sources.opensubtitles ? await searchSource('opensubtitles', query) : [])];
+  const fromOpenSubtitles = config.sources.opensubtitles ? await searchSource('opensubtitles', query) : { found: [], failed: false };
+  let incomplete = fromOpenSubtitles.failed;
+  const firstChoice = [...uploaded, ...fromOpenSubtitles.found];
   let ranked = rank(firstChoice, ranking);
   const missing = config.languages.filter((language) => {
     const best = Math.max(-1, ...ranked.filter((subtitle) => subtitle.lang === language && !subtitle.forced).map((subtitle) => subtitle.match));
     return best < 0 || (extra.filename && best < GOOD_MATCH);
   });
   if (missing.length && config.sources.supersubtitles) {
-    const fromSuperSubtitles = (await searchSource('supersubtitles', query)).filter((subtitle) => missing.includes(subtitle.lang));
-    ranked = rank([...firstChoice, ...fromSuperSubtitles], ranking);
+    const { found, failed } = await searchSource('supersubtitles', query);
+    incomplete ||= failed || titleFailed; // it is searched by title
+    ranked = rank([...firstChoice, ...found.filter((subtitle) => missing.includes(subtitle.lang))], ranking);
   }
 
   if (settings.debug) {
@@ -122,6 +129,7 @@ async function findSubtitles({ type, id, extra = {}, config }) {
   const names = namesOf(ranked);
   return {
     subtitles: ranked.map((subtitle, index) => forPlayers(subtitle, names[index], video)),
+    incomplete,
     title: describe(meta, video),
     video: { type, ...video, name: meta?.name || null, year: Number.parseInt(meta?.year, 10) || null },
     served: ranked.map((subtitle, index) => [subtitle.filename || subtitle.release, SOURCES[subtitle.source].name, names[index], `${subtitle.source}:${subtitle.sourceId}`])
