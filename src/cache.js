@@ -126,6 +126,7 @@ class Cache {
       const file = this.fileFor(key);
       await fs.writeFile(`${file}.tmp`, encode(value, expiresAt));
       await fs.rename(`${file}.tmp`, file);
+      expiryOf.set(file, expiresAt);
       scheduleDiskCount();
     } catch (error) {
       console.error(`[cache] could not write ${this.name}:`, error.message);
@@ -185,6 +186,16 @@ class Cache {
   }
 }
 
+// When each cache file expires, so the cleanup only has to read a file it hasn't seen yet (after a
+// restart) and not the whole cache every time.
+const expiryOf = new Map(); // file -> time
+const UNFINISHED_MS = 10 * 60 * 1000; // a ".tmp" file older than this was left by a crash
+
+async function removeFile(file) {
+  expiryOf.delete(file);
+  await fs.rm(file, { force: true });
+}
+
 // Disk cleanup: delete expired files, then the least recently used ones while over CACHE_DIR_MAX_MB.
 async function cleanDisk() {
   if (!diskRoot) return { files: 0, bytes: 0 };
@@ -195,11 +206,15 @@ async function cleanDisk() {
       const file = path.join(cache.dir, name);
       try {
         const stat = await fs.stat(file);
-        const { expiresAt } = JSON.parse(await fs.readFile(file, 'utf8'));
-        if (expiresAt <= Date.now() || name.endsWith('.tmp')) await fs.rm(file, { force: true });
+        if (name.endsWith('.tmp')) {
+          if (Date.now() - stat.mtimeMs > UNFINISHED_MS) await removeFile(file);
+          continue; // otherwise it is being written right now
+        }
+        if (!expiryOf.has(file)) expiryOf.set(file, decode(await fs.readFile(file, 'utf8')).expiresAt);
+        if (!(expiryOf.get(file) > Date.now())) await removeFile(file);
         else files.push({ file, size: stat.size, mtime: stat.mtimeMs });
       } catch {
-        await fs.rm(file, { force: true });
+        await removeFile(file);
       }
     }
   }
@@ -208,7 +223,7 @@ async function cleanDisk() {
   while (bytes > diskMaxBytes && files.length) {
     const oldest = files.shift();
     bytes -= oldest.size;
-    await fs.rm(oldest.file, { force: true });
+    await removeFile(oldest.file);
   }
   diskUsage = { files: files.length, bytes };
   return diskUsage;
@@ -235,6 +250,7 @@ if (diskRoot) setTimeout(() => cleanDisk().catch(() => {}), 5000).unref();
 
 module.exports = {
   createCache: (name, options) => new Cache(name, options),
+  cleanDisk,
   cacheStats: () => ({
     caches: registry.filter((cache) => !cache.hidden).map((cache) => cache.stats()),
     disk: diskRoot ? { enabled: true, ...diskUsage, maxBytes: diskMaxBytes } : { enabled: false }
