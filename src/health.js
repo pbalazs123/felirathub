@@ -11,20 +11,10 @@ const SOURCES = [
 ];
 
 const CHECK_EVERY_MS = 30 * 60 * 1000;
-const checks = new Map(); // host -> { ok, ms, time, error }
 
+// The results are counted by net.js, like those of any other request.
 async function checkAll() {
-  await Promise.all(
-    SOURCES.map(async (source) => {
-      const startedAt = Date.now();
-      try {
-        await net.getBuffer(source.check, { maxBytes: 512 * 1024 });
-        checks.set(source.host, { ok: true, ms: Date.now() - startedAt, time: Date.now() });
-      } catch (error) {
-        checks.set(source.host, { ok: false, ms: Date.now() - startedAt, time: Date.now(), error: error.message });
-      }
-    })
-  );
+  await Promise.allSettled(SOURCES.map((source) => net.getBuffer(source.check, { maxBytes: 512 * 1024 })));
 }
 
 function start() {
@@ -32,4 +22,4 @@ function start() {
   setInterval(() => checkAll().catch(() => {}), CHECK_EVERY_MS).unref();
 }
 
-module.exports = { SOURCES, start, lastCheck: (host) => checks.get(host) || null };
+module.exports = { SOURCES, start };
