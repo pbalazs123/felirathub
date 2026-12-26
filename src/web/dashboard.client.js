@@ -36,6 +36,32 @@
     var s = Math.floor(ms / 1000), d = Math.floor(s / 86400), h = Math.floor((s % 86400) / 3600), m = Math.floor((s % 3600) / 60);
     return (d ? d + 'd ' : '') + h + 'h ' + m + 'm';
   }
+  // The answer of a dashboard request as JSON. A finished session shows the sign-in page; any other
+  // failure is shown in the status line at the top, for 15 seconds.
+  var problem = null;
+  function request(path, options) {
+    options = options || {};
+    options.credentials = 'same-origin';
+    if (!options.method) options.cache = 'no-store';
+    return fetch(api + path, options).then(function (res) {
+      if (res.status === 401) { location.reload(); return null; }
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return res.json();
+    });
+  }
+  function postJson(path, body) {
+    return request(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  }
+  function showStatus(text) {
+    if (problem && Date.now() > problem.until) problem = null;
+    $('status').innerHTML = [esc(text), problem ? '<span class="bad">' + esc(problem.text) + '</span>' : ''].filter(Boolean).join(' · ');
+  }
+  function showError(what) {
+    return function (error) {
+      problem = { text: what + ': ' + error.message, until: Date.now() + 15000 };
+      showStatus('');
+    };
+  }
   function percent(part, total) { return total ? Math.round((part / total) * 100) + '%' : '–'; }
   // Flag images from flagcdn.com; only the two-letter country code is requested.
   function flag(code) {
@@ -206,7 +232,7 @@
       var pill = src.status === 'healthy' ? 'good' : src.status === 'degraded' ? 'warn' : src.status === 'down' ? 'bad' : '';
       return '<div class="source"><span class="dot ' + src.status + '"></span>' +
         '<div><strong>' + esc(src.name) + '</strong><small>' + esc(src.host) + '</small></div>' +
-        '<div class="num">' + src.callsToday + '<small>calls today</small></div>' +
+        '<div class="num">' + src.callsToday + '<small>calls today' + (src.rateLimited ? ' · <span class="warn" title="Given up because too many requests were waiting">' + src.rateLimited + ' dropped</span>' : '') + '</small></div>' +
         '<div class="num">' + (src.successRate == null ? '–' : src.successRate + '%') + '<small>success</small></div>' +
         '<div class="num">' + (src.averageMs ? duration(src.averageMs) : '–') + '<small>average</small></div>' +
         (src.pausedUntil ? '<span class="pill warn" title="Too many errors; requests to this site wait">paused until ' + new Date(src.pausedUntil).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) + '</span>' : '<span class="pill ' + pill + '">' + label + '</span>') + '</div>';
@@ -340,9 +366,9 @@
   // from a request line, which fills in the film or episode and the played file's release).
   var LANGUAGES = { hun: 'Magyar', eng: 'English' };
   function loadUploads() {
-    fetch(api + '/uploads?t=' + Date.now(), { cache: 'no-store', credentials: 'same-origin' })
-      .then(function (res) { if (res.status === 401) { location.reload(); return null; } return res.json(); })
-      .then(function (u) { if (u) renderUploads(u); });
+    request('/uploads?t=' + Date.now())
+      .then(function (u) { if (u) renderUploads(u); })
+      .catch(showError('Could not load the uploads'));
   }
   // The same select, "Delete selected" and "Clear all" as on the Requests tab.
   var uploadsSelected = {};
@@ -384,8 +410,9 @@
     updateUploadsDelete();
   });
   function deleteUploads(body) {
-    fetch(api + '/uploads/delete', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
-      .then(function () { uploadsSelected = {}; loadUploads(); });
+    postJson('/uploads/delete', body)
+      .then(function () { uploadsSelected = {}; loadUploads(); })
+      .catch(showError('Could not delete the subtitles'));
   }
   $('uploads-delete').addEventListener('click', function () {
     var ids = Object.keys(uploadsSelected).map(Number);
@@ -500,9 +527,9 @@
   var searchTimer = null;
   function loadHistory() {
     var q = '?page=' + historyState.page + '&search=' + encodeURIComponent(historyState.search) + '&kind=' + encodeURIComponent(historyState.kind) + '&t=' + Date.now();
-    fetch(api + '/history' + q, { cache: 'no-store', credentials: 'same-origin' })
-      .then(function (res) { if (res.status === 401) { location.reload(); return null; } return res.json(); })
-      .then(function (h) { if (h) renderHistory(h); });
+    request('/history' + q)
+      .then(function (h) { if (h) renderHistory(h); })
+      .catch(showError('Could not load the requests'));
   }
   function renderHistory(h) {
     var now = Date.now();
@@ -541,8 +568,9 @@
     $('history-delete').textContent = 'Delete selected (' + count + ')';
   }
   function deleteHistory(body) {
-    fetch(api + '/history/delete', { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
-      .then(function () { historyState.selected = {}; loadHistory(); });
+    postJson('/history/delete', body)
+      .then(function () { historyState.selected = {}; loadHistory(); })
+      .catch(showError('Could not delete the requests'));
   }
   $('history-table').addEventListener('click', toggleRequest);
   $('range').addEventListener('click', function (e) {
@@ -568,12 +596,7 @@
   });
 
   function refresh() {
-    fetch(api + '?t=' + Date.now(), { cache: 'no-store', credentials: 'same-origin' })
-      .then(function (res) {
-        if (res.status === 401) { location.reload(); return null; }
-        if (!res.ok) throw new Error('HTTP ' + res.status);
-        return res.json();
-      })
+    request('?t=' + Date.now())
       .then(function (s) {
         if (!s) return;
         last = s;
@@ -581,9 +604,9 @@
         renderCaches(s);
         renderSystem(s);
         if (document.querySelector('section[data-tab="history"]').classList.contains('active')) loadHistory();
-        $('status').textContent = 'Updated ' + new Date().toLocaleTimeString() + ' · refreshes every 5 seconds';
+        showStatus('Updated ' + new Date().toLocaleTimeString() + ' · refreshes every 5 seconds');
       })
-      .catch(function (error) { $('status').innerHTML = '<span class="bad">Could not load statistics: ' + esc(error.message) + '</span>'; });
+      .catch(showError('Could not load statistics'));
   }
 
   $('logout').addEventListener('click', function () {
