@@ -16,18 +16,18 @@ const HOUR = 60 * 60 * 1000;
 const searches = createCache('supersubtitles-searches', { label: 'SuperSubtitles searches', maxEntries: 5000, persist: true });
 
 // The season listing can still contain deleted subtitles, whose download is a short "Felirat nem
-// talalhato!" (not found) page. After such a download the subtitle is left out for a day.
+// talalhato!" (not found) page. After such a download the subtitle is left out for a day. Kept by
+// download address, not ID: a made-up link with a real ID must not hide the real subtitle.
 const MISSING_MS = 24 * HOUR;
-const missing = new Map(); // subtitle ID -> until
-const isMissing = (id) => (missing.get(String(id)) ?? 0) > Date.now();
+const missing = new Map(); // download URL -> until
+const isMissing = (url) => (missing.get(url) ?? 0) > Date.now();
 
 function isNotFoundPage(buffer) {
   return buffer.length < 4096 && /felirat nem tal[aá]lhat/i.test(buffer.toString('utf8'));
 }
 
-function markMissing(id) {
-  if (!id) return;
-  missing.set(String(id), Date.now() + MISSING_MS);
+function markMissing(url) {
+  missing.set(url, Date.now() + MISSING_MS);
   if (missing.size > 10000) missing.delete(missing.keys().next().value);
 }
 
@@ -37,6 +37,21 @@ function pageUrl(params) {
     if (value !== undefined && value !== null && value !== '') url.searchParams.set(key, String(value));
   }
   return url.toString();
+}
+
+// The download address of a subtitle, always written the same way.
+const downloadUrl = (file, id) => pageUrl({ action: 'letolt', fnev: file, felirat: id });
+
+// A subtitle download link as such an address, or null for anything else: the links players send
+// back can be changed by anyone, and must not reach other pages of the site.
+function readDownloadUrl(value) {
+  if (typeof value !== 'string' || !URL.canParse(value)) return null;
+  const url = new URL(value);
+  if (url.origin !== SITE || url.username || url.password || !['/', '/index.php'].includes(url.pathname)) return null;
+  const only = (name) => (url.searchParams.getAll(name).length === 1 ? url.searchParams.get(name) : null);
+  const id = only('felirat');
+  if (only('action') !== 'letolt' || !/^\d{1,12}$/.test(id ?? '')) return null;
+  return downloadUrl(only('fnev') ?? '', id);
 }
 
 // One subtitle per result row. "original" is the original title with year and release info,
@@ -55,7 +70,7 @@ function readResults(html, { seasonPack = false } = {}) {
     const download = new URL(link, SITE);
     const file = download.searchParams.get('fnev') || '';
     const id = download.searchParams.get('felirat');
-    if (!id) return;
+    if (!/^\d+$/.test(id ?? '')) return;
 
     const hungarian = row.find('.magyar').first().text().trim();
     const original = row.find('.eredeti').first().text().trim();
@@ -67,7 +82,7 @@ function readResults(html, { seasonPack = false } = {}) {
       sourceId: id,
       lang,
       release: file || original || hungarian,
-      url: download.toString(),
+      url: downloadUrl(file, id),
       needsProxy: true,
       forced,
       seasonPack: seasonPack || /\.(zip|rar)$/i.test(file),
@@ -97,27 +112,31 @@ async function searchMovie({ names, year }) {
   return [];
 }
 
-// Show IDs for a name, best match first; among equally good names ("The Office (UK) (2001)",
-// "The Office (US) (2005)") the one from the wanted year. When the site knows no such show it
-// answers with one row that is not a show ("Nincs találat", ID "-100x"), which is left out:
-// asked for that ID, the site lists subtitles of unrelated shows.
-async function findShows(name, year) {
+// At most this many shows are looked at in one search, to keep the load on the site low.
+const MAX_SHOWS = 3;
+
+// "Star Trek" for "Star Trek: Discovery" (cinemeta.searchNames adds these).
+const isShortened = (name, names) => names.some((other) => other.startsWith(`${name}:`) || other.startsWith(`${name} - `));
+
+// Show IDs for a name. The site suggests every show containing the words ("You" also gives Young
+// Sheldon), so only shows with exactly one of the wanted names count. Of same-name shows ("The
+// Office (UK) (2001)", "The Office (US) (2005)") the ones from the wanted year (give or take one)
+// are used, if there are any; a shortened name needs the right year, because it is often another
+// show. When the site knows no such show it answers with one row that is not a show ("Nincs
+// találat", ID "-100x"), which is left out: asked for that ID, the site lists unrelated subtitles.
+async function findShows(name, { names, year }) {
+  const titles = (list) => new Set(list.map(normalizeTitle).filter(Boolean));
+  const wanted = titles(names);
+  const fullNames = titles(names.filter((other) => !isShortened(other, names)));
   const shows = await net.getJson(pageUrl({ action: 'autoname', term: name, nyelv: 0 }));
   if (!Array.isArray(shows)) return [];
-  const wanted = normalizeTitle(name);
-  const closeness = (show) => {
-    const title = normalizeTitle(show.name);
-    if (title === wanted) return 3;
-    if (title.startsWith(wanted)) return 2;
-    return title.includes(wanted) ? 1 : 0;
-  };
-  const wantedYear = String(year || '').match(/\d{4}/)?.[0];
-  const fromYear = (show) => (wantedYear && String(show.name).includes(`(${wantedYear})`) ? 1 : 0);
-  return shows
-    .filter((show) => /^\d+$/.test(String(show?.ID)))
-    .map((show, position) => ({ id: String(show.ID), score: closeness(show), year: fromYear(show), position }))
-    .sort((a, b) => b.score - a.score || b.year - a.year || a.position - b.position)
-    .map((show) => show.id);
+  const sameName = shows
+    .filter((show) => /^\d+$/.test(String(show?.ID)) && wanted.has(normalizeTitle(show.name)))
+    .map((show) => ({ id: String(show.ID), full: fullNames.has(normalizeTitle(show.name)), year: Number([...String(show.name).matchAll(/\((\d{4})\)/g)].at(-1)?.[1]) || null }));
+  const distance = (show) => (year && show.year ? Math.abs(show.year - year) : Infinity);
+  const rightYear = sameName.filter((show) => distance(show) <= 1).sort((a, b) => distance(a) - distance(b));
+  const usable = rightYear.length ? rightYear : sameName.filter((show) => show.full);
+  return [...new Set(usable.map((show) => show.id))];
 }
 
 // One row per subtitle and compatible release, e.g. { language: 'Magyar', nev: 'Show - 6x04
@@ -146,7 +165,7 @@ async function seasonListing(showId, season, episode) {
       lang,
       release: row.fnev,
       releases: release ? [release] : [],
-      url: pageUrl({ action: 'letolt', fnev: row.fnev, felirat: id }),
+      url: downloadUrl(row.fnev, id),
       needsProxy: true,
       forced: /\bforced\b|szinkronoshoz/i.test(`${row.fnev} ${row.nev}`),
       seasonPack
@@ -165,8 +184,12 @@ async function seasonPages(showId, season, episode) {
 
 async function searchSeries({ names, year, season, episode }) {
   if (!season || !episode) return [];
+  const asked = new Set();
   for (const name of names) {
-    for (const showId of await findShows(name, year)) {
+    for (const showId of await findShows(name, { names, year })) {
+      if (asked.has(showId)) continue;
+      if (asked.size >= MAX_SHOWS) return [];
+      asked.add(showId);
       let found;
       try {
         found = await seasonListing(showId, season, episode);
@@ -183,15 +206,15 @@ async function searchSeries({ names, year, season, episode }) {
 // query: { type, names, year, season, episode }
 function search(query) {
   if (!query.names.length) return Promise.resolve([]);
-  // "2": results cached before unknown shows were left out are not used any more.
-  const key = JSON.stringify([2, query.type, query.names, query.year, query.season, query.episode]);
+  // "3": results cached before other shows with similar names were left out are not used any more.
+  const key = JSON.stringify([3, query.type, query.names, query.year, query.season, query.episode]);
   return searches
     .getOrLoad(
       key,
       () => (query.type === 'movie' ? searchMovie(query) : searchSeries(query)),
       (found) => (found.length ? settings.searchCacheHours * HOUR : HOUR)
     )
-    .then((found) => found.filter((subtitle) => !isMissing(subtitle.sourceId)));
+    .then((found) => found.filter((subtitle) => !isMissing(subtitle.url)));
 }
 
-module.exports = { name: 'SuperSubtitles', search, SITE, isNotFoundPage, markMissing };
+module.exports = { name: 'SuperSubtitles', search, isNotFoundPage, markMissing, readDownloadUrl };
