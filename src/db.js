@@ -55,12 +55,8 @@ db.exec(`
     errors INTEGER NOT NULL DEFAULT 0,
     total_ms INTEGER NOT NULL DEFAULT 0
   );
-  CREATE TABLE IF NOT EXISTS daily_titles (
-    day TEXT NOT NULL,
-    title TEXT NOT NULL,
-    count INTEGER NOT NULL DEFAULT 0,
-    PRIMARY KEY (day, title)
-  );
+  -- Kept titles and file names longer than HISTORY_DAYS, and nothing used it.
+  DROP TABLE IF EXISTS daily_titles;
   CREATE TABLE IF NOT EXISTS daily_sources (
     day TEXT NOT NULL,
     host TEXT NOT NULL,
