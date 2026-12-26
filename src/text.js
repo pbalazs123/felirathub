@@ -18,7 +18,10 @@ function pad(number) {
 }
 
 // Subtitle text as UTF-8: most Hungarian subtitles are Windows-1250, which players show as garbage.
+// UTF-16 files are recognised by the mark at their start.
 function toUtf8(buffer) {
+  if (buffer[0] === 0xff && buffer[1] === 0xfe) return Buffer.from(new TextDecoder('utf-16le').decode(buffer), 'utf8');
+  if (buffer[0] === 0xfe && buffer[1] === 0xff) return Buffer.from(new TextDecoder('utf-16be').decode(buffer), 'utf8');
   if (buffer.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf]))) return buffer;
   try {
     new TextDecoder('utf-8', { fatal: true }).decode(buffer);
