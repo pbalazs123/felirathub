@@ -64,7 +64,7 @@ function loginPage({ enabled, baseUrl }) {
       body: JSON.stringify({ password: document.getElementById('password').value })
     }).then(function (res) {
       if (res.ok) { location.reload(); return; }
-      error.textContent = res.status === 429 ? 'Too many attempts. Try again in 15 minutes.' : 'Wrong password.';
+      error.textContent = res.status === 429 ? 'Too many attempts. Try again later (at most 15 minutes).' : res.status === 401 ? 'Wrong password.' : 'Sign-in failed (HTTP ' + res.status + ').';
     }).catch(function () { error.textContent = 'Could not reach the server.'; });
   });
 })();
