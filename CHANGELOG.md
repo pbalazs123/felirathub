@@ -3,6 +3,16 @@
 Release notes of FeliratHUB. Test builds (the `dev` image) have no entry here.
 Published releases are also listed at https://github.com/pbalazs123/felirathub/releases.
 
+## 0.1.3
+
+- **Fixed: subtitles of the wrong show or episode.** Shows with similar names are no longer mixed up ("You" could give Young Sheldon), and an episode missing from a season pack no longer gives another one.
+- **Fixed: "no subtitles" after a short outage.** When a source can't be reached, the empty answer is no longer cached. Error pages are no longer served as subtitles.
+- **More encodings.** UTF-16 subtitles display correctly, also as uploads.
+- **Safer to run in public.** Made-up links can't pause a source, database errors don't stop the addon, and the request history has a size limit. One visitor can make 60 searches and downloads a minute (`CLIENT_LIMIT_PER_MINUTE`).
+- **Dashboard.** Wrong passwords from others can't lock you out, only its own page can change something, and failed actions show an error.
+- **Privacy.** Titles and file names are no longer kept longer than the request history.
+- **Pre-releases** no longer become `latest`.
+
 ## 0.1.2
 
 - **Uploads tab like Requests.** Select uploaded subtitles with checkboxes, then **Delete selected**, or **Clear all**.
