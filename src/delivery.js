@@ -7,7 +7,8 @@ const { createExtractorFromData } = require('node-unrar-js');
 const net = require('./net');
 const settings = require('./settings');
 const { createCache } = require('./cache');
-const { SITE, isNotFoundPage, markMissing } = require('./sources/supersubtitles');
+const { isNotFoundPage, markMissing, readDownloadUrl } = require('./sources/supersubtitles');
+const { describeRelease } = require('./release');
 const { toUtf8 } = require('./text');
 
 const HOUR = 60 * 60 * 1000;
@@ -17,18 +18,33 @@ const files = createCache('subtitle-files', { label: 'Subtitle files', maxBytes:
 // Kept for an hour so the next episode of a season pack doesn't download the archive again.
 const archives = createCache('season-packs', { label: 'Season-pack archives', maxBytes: 64 * 1024 * 1024 });
 
+// An error with the HTTP status to answer with.
+function failure(status, message) {
+  return Object.assign(new Error(message), { status });
+}
+
 function linkFor({ url, season, episode }) {
   const token = Buffer.from(JSON.stringify({ u: url, s: season ?? null, e: episode ?? null })).toString('base64url');
   return `/subfile/${token}.srt`;
 }
 
-// Links come from the request, so only feliratok.eu downloads are accepted; otherwise anyone
-// could make the server fetch arbitrary URLs. ("originalUrl" tokens are from SuperSubtitles 1.x.)
+function episodeNumber(value) {
+  const number = Number(value ?? NaN);
+  return Number.isInteger(number) && number > 0 && number < 10000 ? number : null;
+}
+
+// Links come from the request, so only feliratok.eu subtitle downloads are accepted; otherwise
+// anyone could make the server fetch arbitrary URLs. ("originalUrl" tokens are from SuperSubtitles 1.x.)
 function readLink(token) {
-  const data = JSON.parse(Buffer.from(token, 'base64url').toString('utf8'));
-  const url = data.u ?? data.originalUrl;
-  if (typeof url !== 'string' || new URL(url).origin !== SITE) throw new Error('Not a SuperSubtitles link');
-  return { url, season: data.s ?? data.season ?? null, episode: data.e ?? data.episode ?? null };
+  let data = null;
+  try {
+    data = JSON.parse(Buffer.from(token, 'base64url').toString('utf8'));
+  } catch {
+    // not one of our links
+  }
+  const url = readDownloadUrl(data?.u ?? data?.originalUrl);
+  if (!url) throw failure(400, 'Not a SuperSubtitles link');
+  return { url, season: episodeNumber(data.s ?? data.season), episode: episodeNumber(data.e ?? data.episode) };
 }
 
 function kindOf(buffer) {
@@ -37,9 +53,12 @@ function kindOf(buffer) {
   return 'text';
 }
 
-// The file for the wanted episode ("S02E05", "2x05"), else the only or first subtitle file.
+// The subtitle file for the wanted episode ("S02E05", "2x05"), or the only one there is. Names that
+// say less ("Episode 5", "05", "205") count when exactly one file fits. Null when the episode isn't
+// there: a subtitle of another episode would be worse than none.
 function chooseFile(names, season, episode) {
   const subtitles = names.filter((name) => SUBTITLE_FILE.test(name));
+  if (subtitles.length <= 1) return subtitles[0] ?? null;
   if (season && episode) {
     const s = Number(season);
     const e = Number(episode);
@@ -49,8 +68,21 @@ function chooseFile(names, season, episode) {
     ];
     const match = subtitles.find((name) => patterns.some((pattern) => pattern.test(name)));
     if (match) return match;
+
+    const unclear = subtitles.map((name) => ({ name, base: name.split('/').pop(), release: describeRelease(name) }))
+      .filter(({ release }) => release.episode === null && (release.season === null || release.season === s));
+    const weakPatterns = [
+      new RegExp(`(?<![a-z0-9])e(?:p(?:isode)?)?[ ._-]*0*${e}(?!\\d)`, 'i'),
+      new RegExp(`(?<![a-z0-9])0*${e}(?![a-z0-9])`, 'i'),
+      new RegExp(`(?<![a-z0-9])0*${s}${String(e).padStart(2, '0')}(?![a-z0-9])`, 'i')
+    ];
+    for (const pattern of weakPatterns) {
+      const fits = unclear.filter(({ base }) => pattern.test(base));
+      if (fits.length === 1) return fits[0].name;
+    }
+    return null;
   }
-  return subtitles[0] ?? null;
+  return subtitles[0];
 }
 
 // Reads one ZIP entry, giving up as soon as it unpacks to more than the limit (zip bombs).
@@ -78,7 +110,7 @@ function readZipEntry(entry, maxBytes) {
 async function fromZip(buffer, season, episode) {
   const zip = await JSZip.loadAsync(buffer);
   const name = chooseFile(Object.keys(zip.files).filter((n) => !zip.files[n].dir), season, episode);
-  if (!name) throw new Error('No subtitle in the ZIP');
+  if (!name) throw failure(404, 'No subtitle for this episode in the ZIP');
   return readZipEntry(zip.file(name), settings.subtitleMaxBytes);
 }
 
@@ -87,7 +119,7 @@ async function fromRar(buffer, season, episode) {
   const extractor = await createExtractorFromData({ data });
   const headers = [...extractor.getFileList().fileHeaders];
   const name = chooseFile(headers.map((header) => header.name), season, episode);
-  if (!name) throw new Error('No subtitle in the RAR');
+  if (!name) throw failure(404, 'No subtitle for this episode in the RAR');
   const size = headers.find((header) => header.name === name).unpSize;
   if (size > settings.subtitleMaxBytes) throw new Error(`Subtitle unpacks to ${size} bytes`); // RAR bombs
   const [file] = [...extractor.extract({ files: [name] }).files];
@@ -115,6 +147,12 @@ function download(url) {
   );
 }
 
+// The site can answer with a page (e.g. during maintenance) instead of the subtitle; it must not be
+// sent to players or cached as one.
+function isWebPage(buffer) {
+  return /^(?:\xef\xbb\xbf)?\s*<(?:!doctype|html|head|body)\b/i.test(buffer.subarray(0, 512).toString('latin1'));
+}
+
 // A downloaded file (subtitle, ZIP or RAR) -> the subtitle for the episode, as UTF-8.
 async function subtitleFrom(buffer, { season, episode } = {}) {
   const kind = kindOf(buffer);
@@ -123,17 +161,21 @@ async function subtitleFrom(buffer, { season, episode } = {}) {
     : kind === 'rar' ? await limited(() => fromRar(buffer, season, episode))
     : buffer;
   if (subtitle.length > settings.subtitleMaxBytes) throw new Error(`Subtitle too large (${subtitle.length} bytes)`);
-  return toUtf8(subtitle);
+  if (isWebPage(subtitle)) throw new Error('Got a web page instead of a subtitle');
+  const text = toUtf8(subtitle);
+  if (!text.toString('utf8').trim()) throw new Error('The subtitle is empty');
+  return text;
 }
 
 function getFile(link) {
   return files.getOrLoad(
-    JSON.stringify([link.url, link.season, link.episode]),
+    // "2": files cached before the checks for the right episode and for web pages are not used any more.
+    JSON.stringify([2, link.url, link.season, link.episode]),
     async () => {
       const buffer = await download(link.url);
       if (isNotFoundPage(buffer)) {
-        markMissing(new URL(link.url).searchParams.get('felirat'));
-        throw new Error('The subtitle was deleted from feliratok.eu');
+        markMissing(link.url);
+        throw failure(404, 'The subtitle was deleted from feliratok.eu');
       }
       return subtitleFrom(buffer, link);
     },
