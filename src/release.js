@@ -24,7 +24,9 @@ const SOURCES = [
 // isn't one.
 const EDITIONS = [
   ['extended', /\bextended\b/],
-  ['directors', /\bdirector'?s?[ ._-]?cut\b|\bdc\b/],
+  // "DC" alone is also a comics publisher ("DC League of Super-Pets"), so it only counts after the
+  // year or right before the technical part of the name.
+  ['directors', /\bdirector'?s?[ ._-]?cut\b|\b(?:19|20)\d{2}\b.*\bdc\b|\bdc[ ._-]+(?:\d{3,4}[pi]|web|blu|bd|br|hdtv|dvd|uhd|remux|remaster|[xh][ ._]?26)/],
   ['uncut', /\buncut\b/],
   ['unrated', /\bunrated\b/],
   ['final', /\bfinal[ ._-]cut\b/],
@@ -47,7 +49,7 @@ function describeRelease(name) {
 
   let season = null;
   let episode = null;
-  const episodeMatch = text.match(/\bs(\d{1,2})[ ._-]?e(\d{1,3})\b/) || text.match(/\b(\d{1,2})x(\d{2,3})\b/);
+  const episodeMatch = text.match(/\bs(\d{1,2})[ ._-]?e(\d{1,3})\b/) || text.match(/\b(\d{1,2})x(?!26[45]\b)(\d{2,3})\b/); // not "DD5.1x264"
   if (episodeMatch) {
     season = Number(episodeMatch[1]);
     episode = Number(episodeMatch[2]);
