@@ -24,12 +24,23 @@ function basePath(value) {
   return trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
 }
 
+// One of the given words, or the first one.
+function choice(name, words) {
+  const value = String(env[name] ?? '').trim().toLowerCase();
+  return words.includes(value) ? value : words[0];
+}
+
 module.exports = {
   port: integer('PORT', 7000, { max: 65535 }),
   basePath: basePath(env.APP_BASE_PATH),
   // Needed behind proxies that don't pass the real host (e.g. BeamUp).
   publicUrl: String(env.PUBLIC_URL || '').trim().replace(/\/+$/, ''),
   dashboardPassword: String(env.DASHBOARD_PASSWORD || ''),
+
+  // Where the visitor's address comes from (src/web/visitor.js), and how many searches and subtitle
+  // downloads one visitor may make per minute (0 = no limit).
+  clientIpHeader: choice('CLIENT_IP_HEADER', ['auto', 'cf-connecting-ip', 'x-forwarded-for', 'x-real-ip', 'none']),
+  clientLimitPerMinute: integer('CLIENT_LIMIT_PER_MINUTE', 60, { min: 0, max: 100000 }),
 
   // Defaults for users who haven't configured the addon.
   openSubtitlesByDefault: flag('OPENSUBTITLES', true),
