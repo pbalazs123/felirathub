@@ -24,7 +24,6 @@ function statusOf(site) {
 function sources() {
   return health.SOURCES.map((source) => {
     const site = stats.siteStats(source.host);
-    const check = health.lastCheck(source.host);
     return {
       id: source.id,
       name: source.name,
@@ -33,7 +32,6 @@ function sources() {
       averageMs: site.averageMs,
       callsToday: site.okToday + site.errorToday,
       successRate: site.okToday + site.errorToday ? Math.round((site.okToday / (site.okToday + site.errorToday)) * 1000) / 10 : null,
-      lastCheck: check,
       pausedUntil: net.pausedUntil(source.host),
       status: statusOf(site)
     };
@@ -43,8 +41,10 @@ function sources() {
 function settingsSummary() {
   return [
     ['Requests per second to each site', String(settings.requestsPerSecond)],
+    ['Searches and downloads per visitor', settings.clientLimitPerMinute ? `${settings.clientLimitPerMinute} a minute` : 'no limit'],
+    ['Visitor address from', settings.clientIpHeader],
     ['Search results cached for', `${settings.searchCacheHours} hours (1 hour without results)`],
-    ['Request history kept for', `${settings.historyDays} days${persistent ? '' : `, at most ${stats.MEMORY_HISTORY_ROWS.toLocaleString('en')} requests while in memory`} (daily totals: 90 days)`],
+    ['Request history kept for', `${settings.historyDays} days, at most ${stats.MAX_HISTORY_ROWS.toLocaleString('en')} requests${persistent ? '' : ' while in memory'} (daily totals: 90 days)`],
     ['Database', persistent ? databaseFile : settings.dataDir ? `memory only (${settings.dataDir} isn't writable)` : 'memory only (set DATA_DIR to keep history across restarts)'],
     ['Disk cache', cacheStats().disk.enabled ? `${settings.cacheDir} (max ${settings.cacheDirMaxMegabytes} MB)` : settings.cacheDir ? `off (${settings.cacheDir} isn't writable)` : 'off'],
     ['OpenSubtitles for new installs', settings.openSubtitlesByDefault ? 'on' : 'off'],
